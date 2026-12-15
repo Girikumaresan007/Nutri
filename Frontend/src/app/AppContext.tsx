@@ -21,6 +21,11 @@ import {
   toFrontendWeightLog,
   toBackendWeightRequest,
   setOnSessionExpired,
+  subscribeWakeState,
+  getWakeState,
+  pingHealth,
+  isAccessTokenExpiringSoon,
+  type WakeState,
   type LoginRequest,
   type RegisterRequest,
   type UserSummary,
@@ -54,7 +59,11 @@ interface AppContextValue {
   authStatus: AuthStatus;
   isAuthenticated: boolean;
   isAuthLoading: boolean;
+  isAutoReconnecting: boolean;
+  syncError: string | null;
+  wakeState: WakeState;
   retryConnection: () => Promise<void>;
+  resyncAllData: () => Promise<void>;
   login: (credentials: LoginRequest) => Promise<void>;
   register: (data: RegisterRequest) => Promise<void>;
   logout: () => Promise<void>;
@@ -120,7 +129,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const hint = getStoredSessionHint();
     return hint ? { id: '', name: hint.name, email: hint.email } : null;
   });
-  const [authStatus, setAuthStatus] = useState<AuthStatus>(() => {
+  const [authStatus, setAuthStatusState] = useState<AuthStatus>(() => {
     const hint = getStoredSessionHint();
     return hint ? 'INITIALIZING' : 'UNAUTHENTICATED';
   });
@@ -145,9 +154,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const foodRequestSeq = useRef(0);
   const profileRequestSeq = useRef(0);
   const hasRestoredRef = useRef(false);
+  const currentUserRef = useRef<UserSummary | null>(currentUser);
+  const authStatusRef = useRef<AuthStatus>(authStatus);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [wakeState, setWakeState] = useState<WakeState>(() => getWakeState());
+  const [isAutoReconnecting, setIsAutoReconnecting] = useState(false);
+  const pendingCookieProbeRef = useRef(false);
+  const autoReconnectAttemptsRef = useRef(0);
+  const syncRetryCountRef = useRef(0);
+  const hiddenAtRef = useRef<number | null>(null);
+
+  const setCurrentUserSync = useCallback((nextUser: UserSummary | null) => {
+    currentUserRef.current = nextUser;
+    setCurrentUser(nextUser);
+  }, []);
+
+  const setAuthStatus = useCallback((nextStatus: AuthStatus) => {
+    authStatusRef.current = nextStatus;
+    setAuthStatusState(nextStatus);
+  }, []);
 
   const isAuthenticated = authStatus === 'AUTHENTICATED' && Boolean(currentUser);
   const isAuthLoading = authStatus === 'INITIALIZING';
+
+  useEffect(() => {
+    return subscribeWakeState(setWakeState);
+  }, []);
 
   // Preserve guest data in local storage ONLY when definitively unauthenticated
   useEffect(() => {
@@ -165,7 +197,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const removeToast = useCallback((id: string) => setToasts((current) => current.filter((item) => item.id !== id)), []);
 
   // Synchronize Profile & Goals whenever user is authenticated
-  const refreshProfileAndGoals = useCallback(async () => {
+  const syncProfileAndGoalsInternal = useCallback(async (): Promise<boolean> => {
+    if (!currentUserRef.current) return true;
     const currentSeq = ++profileRequestSeq.current;
     try {
       const [profRes, goalsRes] = await Promise.allSettled([
@@ -174,18 +207,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ]);
 
       if (currentSeq !== profileRequestSeq.current) {
-        return;
+        return true;
       }
 
       let fetchedProfile: UserProfile | null = null;
       let fetchedGoals: NutritionGoal[] | null = null;
+      let failed = false;
 
       if (profRes.status === 'fulfilled' && profRes.value) {
         fetchedProfile = toFrontendProfile(profRes.value);
+      } else if (profRes.status === 'rejected') {
+        failed = true;
       }
 
       if (goalsRes.status === 'fulfilled' && goalsRes.value) {
         fetchedGoals = goalsRes.value.map(toFrontendGoal);
+      } else if (goalsRes.status === 'rejected') {
+        failed = true;
       }
 
       setData((current) => ({
@@ -196,18 +234,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       if (fetchedProfile) {
         const profileToSync = fetchedProfile;
-        setCurrentUser((current) => (current ? { ...current, name: profileToSync.name, email: profileToSync.email || current.email } : null));
+        setCurrentUser((current) => {
+          const updated = current ? { ...current, name: profileToSync.name, email: profileToSync.email || current.email } : null;
+          currentUserRef.current = updated;
+          return updated;
+        });
       }
+      return !failed;
     } catch {
-      // Keep existing state on error
+      return false;
     }
   }, []);
 
+  const refreshProfileAndGoals = useCallback(async () => {
+    await syncProfileAndGoalsInternal();
+  }, [syncProfileAndGoalsInternal]);
+
   // Synchronize Food Entries and Daily Nutrition Summary with out-of-order race protection
-  const refreshFoodAndSummary = useCallback(async (targetDate?: string) => {
-    if (!currentUser) {
+  const syncFoodAndSummaryInternal = useCallback(async (targetDate?: string): Promise<boolean> => {
+    if (!currentUserRef.current) {
       setDailySummary(null);
-      return;
+      return true;
     }
 
     const date = targetDate ?? selectedDate;
@@ -225,8 +272,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       // If another request started while this was in flight, discard stale response
       if (currentSeq !== foodRequestSeq.current) {
-        return;
+        return true;
       }
+
+      let failed = false;
 
       if (listRes.status === 'fulfilled' && listRes.value?.items) {
         const serverEntries = listRes.value.items.map(toFrontendFoodEntry);
@@ -237,23 +286,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
             entries: [...serverEntries, ...preserved],
           };
         });
+      } else if (listRes.status === 'rejected') {
+        failed = true;
       }
 
       if (sumRes.status === 'fulfilled' && sumRes.value && sumRes.value.date === date) {
         setDailySummary(sumRes.value);
+      } else if (sumRes.status === 'rejected') {
+        failed = true;
       }
+
+      return !failed;
     } catch {
-      // Keep existing state on error
+      return false;
     } finally {
       if (currentSeq === foodRequestSeq.current) {
         setIsFoodLoading(false);
       }
     }
-  }, [currentUser, selectedDate]);
+  }, [selectedDate]);
+
+  const refreshFoodAndSummary = useCallback(async (targetDate?: string) => {
+    await syncFoodAndSummaryInternal(targetDate);
+  }, [syncFoodAndSummaryInternal]);
 
   // Synchronize Workouts from backend
-  const refreshWorkouts = useCallback(async () => {
-    if (!currentUser) return;
+  const syncWorkoutsInternal = useCallback(async (): Promise<boolean> => {
+    if (!currentUserRef.current) return true;
     setIsWorkoutsLoading(true);
 
     try {
@@ -269,16 +328,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
           workouts,
         }));
       }
+      return true;
     } catch {
-      // Preserve local state on error
+      return false;
     } finally {
       setIsWorkoutsLoading(false);
     }
-  }, [currentUser]);
+  }, []);
+
+  const refreshWorkouts = useCallback(async () => {
+    await syncWorkoutsInternal();
+  }, [syncWorkoutsInternal]);
 
   // Synchronize Weights from backend
-  const refreshWeights = useCallback(async () => {
-    if (!currentUser) return;
+  const syncWeightsInternal = useCallback(async (): Promise<boolean> => {
+    if (!currentUserRef.current) return true;
     setIsWeightsLoading(true);
 
     try {
@@ -290,12 +354,64 @@ export function AppProvider({ children }: { children: ReactNode }) {
           weights,
         }));
       }
+      return true;
     } catch {
-      // Preserve local state on error
+      return false;
     } finally {
       setIsWeightsLoading(false);
     }
-  }, [currentUser]);
+  }, []);
+
+  const refreshWeights = useCallback(async () => {
+    await syncWeightsInternal();
+  }, [syncWeightsInternal]);
+
+  const syncRetryTimerRef = useRef<number | null>(null);
+
+  const runInitialCloudSync = useCallback(async (targetDate?: string, allowRetry = true) => {
+    if (!currentUserRef.current) return;
+    if (syncRetryTimerRef.current) {
+      window.clearTimeout(syncRetryTimerRef.current);
+      syncRetryTimerRef.current = null;
+    }
+
+    const results = await Promise.allSettled([
+      syncProfileAndGoalsInternal(),
+      syncFoodAndSummaryInternal(targetDate),
+      syncWorkoutsInternal(),
+      syncWeightsInternal(),
+    ]);
+
+    const anyFailed = results.some((r) => r.status === 'rejected' || r.value === false);
+    if (!anyFailed) {
+      syncRetryCountRef.current = 0;
+      setSyncError(null);
+      return;
+    }
+
+    if (allowRetry && syncRetryCountRef.current < 2 && authStatusRef.current === 'AUTHENTICATED') {
+      syncRetryCountRef.current += 1;
+      syncRetryTimerRef.current = window.setTimeout(() => {
+        void runInitialCloudSync(targetDate, syncRetryCountRef.current < 2);
+      }, 2500);
+    } else if (authStatusRef.current === 'AUTHENTICATED') {
+      setSyncError('Some cloud data could not be loaded yet. Tap Retry Sync.');
+    }
+  }, [syncProfileAndGoalsInternal, syncFoodAndSummaryInternal, syncWorkoutsInternal, syncWeightsInternal]);
+
+  const resyncAllData = useCallback(async () => {
+    syncRetryCountRef.current = 0;
+    setSyncError(null);
+    await runInitialCloudSync(selectedDate, true);
+  }, [runInitialCloudSync, selectedDate]);
+
+  useEffect(() => {
+    return () => {
+      if (syncRetryTimerRef.current) {
+        window.clearTimeout(syncRetryTimerRef.current);
+      }
+    };
+  }, []);
 
   const isRetryingRef = useRef(false);
 
@@ -305,24 +421,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!hint && !forceProbe) {
       // First-time load or guests: load local data immediately without UI blocking
       setData(repository.load() ?? emptyAppData);
-      // Quietly probe backend once in background to restore session if a valid HttpOnly refresh cookie exists
+      // Quietly probe backend once in background (waking Render first) to restore session if a valid HttpOnly refresh cookie exists
       try {
         const result = await authApi.restoreSession();
         if (result.status === 'SUCCESS') {
+          pendingCookieProbeRef.current = false;
           const user = result.data.user;
-          setCurrentUser(user);
+          setCurrentUserSync(user);
           saveSessionHint({ name: user.name, email: user.email });
           setAuthStatus('AUTHENTICATED');
-          void Promise.allSettled([
-            refreshProfileAndGoals(),
-            refreshFoodAndSummary(selectedDate),
-            refreshWorkouts(),
-            refreshWeights(),
-          ]);
+          syncRetryCountRef.current = 0;
+          setSyncError(null);
+          void Promise.allSettled([runInitialCloudSync(selectedDate)]);
           return;
         }
+        if (result.status === 'CONNECTION_ERROR') {
+          pendingCookieProbeRef.current = true;
+        } else {
+          pendingCookieProbeRef.current = false;
+        }
       } catch {
-        // Silently preserve guest mode if backend is unreachable or cookie absent
+        pendingCookieProbeRef.current = true;
       }
       setAuthStatus('UNAUTHENTICATED');
       return;
@@ -331,22 +450,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       const result = await authApi.restoreSession();
       if (result.status === 'SUCCESS') {
+        pendingCookieProbeRef.current = false;
+        autoReconnectAttemptsRef.current = 0;
         const user = result.data.user;
-        setCurrentUser(user);
+        setCurrentUserSync(user);
         saveSessionHint({ name: user.name, email: user.email });
         // Immediately promote to AUTHENTICATED so UI is responsive without waterfall delay
         setAuthStatus('AUTHENTICATED');
+        syncRetryCountRef.current = 0;
+        setSyncError(null);
         // Eagerly prefetch verified cloud data in parallel in the background
-        void Promise.allSettled([
-          refreshProfileAndGoals(),
-          refreshFoodAndSummary(selectedDate),
-          refreshWorkouts(),
-          refreshWeights(),
-        ]);
+        void Promise.allSettled([runInitialCloudSync(selectedDate)]);
       } else if (result.status === 'UNAUTHENTICATED') {
+        pendingCookieProbeRef.current = false;
+        autoReconnectAttemptsRef.current = 0;
         saveSessionHint(null);
-        setCurrentUser(null);
+        setCurrentUserSync(null);
         setDailySummary(null);
+        setSyncError(null);
         setData(repository.load() ?? emptyAppData);
         setAuthStatus('UNAUTHENTICATED');
       } else {
@@ -362,17 +483,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           return current;
         });
-        pushToast({
-          tone: 'error',
-          title: 'Cloud connection unavailable',
-          detail: 'Unable to reach health server. Tap Reconnect when ready.',
-        });
+        if (!isRetryingRef.current) {
+          pushToast({
+            tone: 'error',
+            title: 'Cloud connection unavailable',
+            detail: 'Trying to reconnect automatically in the background…',
+          });
+        }
       }
     } catch {
       setAuthStatus('CONNECTION_ERROR');
       setIsFoodLoading(false);
     }
-  }, [refreshProfileAndGoals, refreshFoodAndSummary, refreshWorkouts, refreshWeights, selectedDate, pushToast]);
+  }, [runInitialCloudSync, selectedDate, pushToast, setAuthStatus, setCurrentUserSync]);
 
   // Run session restoration once on initial app mount
   useEffect(() => {
@@ -384,39 +507,145 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // Hook global session expiration handler (only for genuine 401s when authenticated)
   useEffect(() => {
     setOnSessionExpired(() => {
+      pendingCookieProbeRef.current = false;
+      autoReconnectAttemptsRef.current = 0;
       saveSessionHint(null);
-      setCurrentUser(null);
+      setCurrentUserSync(null);
       setDailySummary(null);
+      setSyncError(null);
       repository.clear();
       setData(emptyAppData);
       setAuthStatus('UNAUTHENTICATED');
       pushToast({ tone: 'info', title: 'Session expired', detail: 'Please sign in again to sync with your account.' });
     });
     return () => setOnSessionExpired(null);
-  }, [pushToast]);
+  }, [pushToast, setAuthStatus, setCurrentUserSync]);
 
-  // Synchronize food entries when selected date changes in an authenticated session
-  const dateChangeMountRef = useRef(true);
+  // Synchronize food entries ONLY when selectedDate actually changes in an authenticated session
+  const prevSelectedDateRef = useRef(selectedDate);
   useEffect(() => {
-    if (dateChangeMountRef.current) {
-      dateChangeMountRef.current = false;
+    if (prevSelectedDateRef.current === selectedDate) {
       return;
     }
-    if (currentUser && authStatus === 'AUTHENTICATED') {
+    prevSelectedDateRef.current = selectedDate;
+    if (currentUserRef.current && authStatus === 'AUTHENTICATED') {
       void refreshFoodAndSummary(selectedDate);
     }
-  }, [selectedDate, currentUser, authStatus, refreshFoodAndSummary]);
+  }, [selectedDate, authStatus, refreshFoodAndSummary]);
 
-  const retryConnection = useCallback(async () => {
+  const retryConnection = useCallback(async (isAuto = false) => {
     if (isRetryingRef.current) return;
     isRetryingRef.current = true;
+    if (isAuto) {
+      setIsAutoReconnecting(true);
+    } else {
+      autoReconnectAttemptsRef.current = 0;
+    }
     setAuthStatus('INITIALIZING');
     try {
       await restoreSessionAndSync(true);
     } finally {
       isRetryingRef.current = false;
+      setIsAutoReconnecting(false);
     }
-  }, [restoreSessionAndSync]);
+  }, [restoreSessionAndSync, setAuthStatus]);
+
+  // Bounded automatic background recovery when CONNECTION_ERROR occurs (e.g., cold start > 120s or temporary drop)
+  useEffect(() => {
+    if (authStatus !== 'CONNECTION_ERROR' || !currentUserRef.current) {
+      return;
+    }
+    const delays = [4000, 8000, 12000, 20000, 30000];
+    if (autoReconnectAttemptsRef.current >= delays.length) {
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+
+    const waitMs = delays[autoReconnectAttemptsRef.current];
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState === 'hidden') return;
+      autoReconnectAttemptsRef.current += 1;
+      void retryConnection(true);
+    }, waitMs);
+
+    return () => window.clearTimeout(timer);
+  }, [authStatus, retryConnection]);
+
+  // Recover automatically on network restore, mobile PWA foreground switch, and foreground keep-alive
+  useEffect(() => {
+    const handleOnline = () => {
+      if (authStatusRef.current === 'CONNECTION_ERROR' && currentUserRef.current) {
+        autoReconnectAttemptsRef.current = 0;
+        void retryConnection(true);
+      } else if (authStatusRef.current === 'UNAUTHENTICATED' && pendingCookieProbeRef.current && !currentUserRef.current) {
+        void restoreSessionAndSync();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+
+      const hiddenDuration = hiddenAtRef.current ? Date.now() - hiddenAtRef.current : 0;
+      hiddenAtRef.current = null;
+
+      if (authStatusRef.current === 'CONNECTION_ERROR' && currentUserRef.current) {
+        autoReconnectAttemptsRef.current = 0;
+        void retryConnection(true);
+      } else if (authStatusRef.current === 'UNAUTHENTICATED' && pendingCookieProbeRef.current && !currentUserRef.current) {
+        void restoreSessionAndSync();
+      } else if (authStatusRef.current === 'AUTHENTICATED' && currentUserRef.current && hiddenDuration >= 120_000) {
+        // Mobile PWA / tab returned from background after >= 2 min:
+        // Ensure backend is awake & refresh token proactively if JWT is close to expiry
+        void (async () => {
+          if (isAccessTokenExpiringSoon(120_000)) {
+            const refreshed = await authApi.restoreSession();
+            if (refreshed.status === 'CONNECTION_ERROR') {
+              setAuthStatus('CONNECTION_ERROR');
+              return;
+            }
+            if (refreshed.status === 'UNAUTHENTICATED') {
+              pendingCookieProbeRef.current = false;
+              autoReconnectAttemptsRef.current = 0;
+              saveSessionHint(null);
+              setCurrentUserSync(null);
+              setDailySummary(null);
+              setSyncError(null);
+              repository.clear();
+              setData(emptyAppData);
+              setAuthStatus('UNAUTHENTICATED');
+              return;
+            }
+          }
+          if (syncError || hiddenDuration >= 600_000) {
+            void resyncAllData();
+          }
+        })();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [retryConnection, restoreSessionAndSync, resyncAllData, setAuthStatus, setCurrentUserSync, syncError]);
+
+  // Active foreground keep-alive ping every 10 minutes so Render Free Tier stays awake while user has the app open
+  useEffect(() => {
+    if (authStatus !== 'AUTHENTICATED') return;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pingHealth();
+      }
+    }, 600_000);
+    return () => window.clearInterval(interval);
+  }, [authStatus]);
 
   const saveProfile = useCallback(async (profile: UserProfile): Promise<UserProfile> => {
     const currentSeq = ++profileRequestSeq.current;
@@ -590,49 +819,51 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (credentials: LoginRequest) => {
     const res = await authApi.login(credentials);
+    pendingCookieProbeRef.current = false;
+    autoReconnectAttemptsRef.current = 0;
+    syncRetryCountRef.current = 0;
     repository.clear();
     saveSessionHint({ name: res.user.name, email: res.user.email });
     setData(emptyAppData);
-    setCurrentUser(res.user);
+    setSyncError(null);
+    setCurrentUserSync(res.user);
     setAuthStatus('AUTHENTICATED');
-    void Promise.allSettled([
-      refreshProfileAndGoals(),
-      refreshFoodAndSummary(selectedDate),
-      refreshWorkouts(),
-      refreshWeights(),
-    ]);
+    void Promise.allSettled([runInitialCloudSync(selectedDate)]);
     pushToast({ tone: 'success', title: `Welcome back, ${res.user.name.split(' ')[0]}` });
-  }, [pushToast, refreshProfileAndGoals, refreshFoodAndSummary, refreshWorkouts, refreshWeights, selectedDate]);
+  }, [pushToast, runInitialCloudSync, selectedDate, setAuthStatus, setCurrentUserSync]);
 
   const registerUser = useCallback(async (req: RegisterRequest) => {
     const res = await authApi.register(req);
+    pendingCookieProbeRef.current = false;
+    autoReconnectAttemptsRef.current = 0;
+    syncRetryCountRef.current = 0;
     repository.clear();
     saveSessionHint({ name: res.user.name, email: res.user.email });
     setData(emptyAppData);
-    setCurrentUser(res.user);
+    setSyncError(null);
+    setCurrentUserSync(res.user);
     setAuthStatus('AUTHENTICATED');
-    void Promise.allSettled([
-      refreshProfileAndGoals(),
-      refreshFoodAndSummary(selectedDate),
-      refreshWorkouts(),
-      refreshWeights(),
-    ]);
+    void Promise.allSettled([runInitialCloudSync(selectedDate)]);
     pushToast({ tone: 'success', title: `Welcome to NutriTrack, ${res.user.name.split(' ')[0]}` });
-  }, [pushToast, refreshProfileAndGoals, refreshFoodAndSummary, refreshWorkouts, refreshWeights, selectedDate]);
+  }, [pushToast, runInitialCloudSync, selectedDate, setAuthStatus, setCurrentUserSync]);
 
   const logout = useCallback(async () => {
     try {
       await authApi.logout();
     } finally {
+      pendingCookieProbeRef.current = false;
+      autoReconnectAttemptsRef.current = 0;
+      syncRetryCountRef.current = 0;
       saveSessionHint(null);
-      setCurrentUser(null);
+      setCurrentUserSync(null);
       setDailySummary(null);
+      setSyncError(null);
       repository.clear();
       setData(emptyAppData);
       setAuthStatus('UNAUTHENTICATED');
       pushToast({ tone: 'info', title: 'Signed out', detail: 'Switched to clean guest mode.' });
     }
-  }, [pushToast]);
+  }, [pushToast, setAuthStatus, setCurrentUserSync]);
 
   const openAuthModal = useCallback((mode: 'login' | 'register' = 'login') => {
     setAuthModal({ open: true, mode });
@@ -751,7 +982,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dailySummary, isFoodLoading, isWorkoutsLoading, isWeightsLoading,
     addFoodModal, openFoodModal, closeFoodModal,
     authModal, openAuthModal, closeAuthModal,
-    currentUser, authStatus, isAuthenticated, isAuthLoading, retryConnection,
+    currentUser, authStatus, isAuthenticated, isAuthLoading, isAutoReconnecting, syncError, wakeState, retryConnection, resyncAllData,
     login, register: registerUser, logout,
     saveProfile, saveGoal, deleteGoal, refreshProfileAndGoals,
     refreshFoodAndSummary, refreshWorkouts, refreshWeights,
@@ -763,7 +994,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     data, selectedDate, dailySummary, isFoodLoading, isWorkoutsLoading, isWeightsLoading,
     addFoodModal, openFoodModal, closeFoodModal,
     authModal, openAuthModal, closeAuthModal,
-    currentUser, authStatus, isAuthenticated, isAuthLoading, retryConnection,
+    currentUser, authStatus, isAuthenticated, isAuthLoading, isAutoReconnecting, syncError, wakeState, retryConnection, resyncAllData,
     login, registerUser, logout,
     saveProfile, saveGoal, deleteGoal, refreshProfileAndGoals,
     refreshFoodAndSummary, refreshWorkouts, refreshWeights,

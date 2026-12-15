@@ -18,7 +18,7 @@ const navItems = [
 ];
 
 export function AppShell() {
-  const { data, openFoodModal, pushToast, currentUser, authStatus, isAuthenticated, openAuthModal, logout, retryConnection } = useApp();
+  const { data, openFoodModal, pushToast, currentUser, authStatus, isAuthenticated, isAutoReconnecting, syncError, wakeState, openAuthModal, logout, retryConnection, resyncAllData } = useApp();
   const [moreOpen, setMoreOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -119,7 +119,7 @@ export function AppShell() {
           <div className="avatar">{initial}</div>
           <div className="account-meta">
             <strong>{displayName}</strong>
-            <span>{isAuthenticated ? 'Connected account' : isReconnecting ? 'Session preserved (offline)' : isConnecting ? 'Connecting…' : 'Local guest mode (click to sign in)'}</span>
+            <span>{isAuthenticated ? (syncError ? 'Cloud sync paused' : 'Connected account') : isReconnecting ? 'Session preserved (reconnecting)' : isConnecting ? (wakeState.isWaking ? 'Waking cloud…' : 'Connecting…') : 'Local guest mode (click to sign in)'}</span>
           </div>
           <ChevronDown size={15} />
         </div>
@@ -151,7 +151,29 @@ export function AppShell() {
               onClick={() => void retryConnection()}
               title="Cloud connection unavailable. Tap to retry."
             >
-              <RefreshCw size={13} /> Reconnect
+              <RefreshCw size={13} className={isAutoReconnecting ? 'spin' : undefined} /> {isAutoReconnecting ? 'Reconnecting…' : 'Reconnect'}
+            </button>
+          ) : isAuthenticated && syncError ? (
+            <button
+              type="button"
+              className="btn-header-reconnect"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 12px',
+                borderRadius: '8px',
+                background: '#fffbeb',
+                color: '#92400e',
+                border: '1px solid #fde68a',
+                fontSize: '0.8125rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+              onClick={() => void resyncAllData()}
+              title={syncError}
+            >
+              <RefreshCw size={13} /> Retry Sync
             </button>
           ) : isConnecting ? (
             <div
@@ -167,7 +189,7 @@ export function AppShell() {
                 fontWeight: 500,
               }}
             >
-              <Loader2 size={13} className="spin" /> Connecting…
+              <Loader2 size={13} className="spin" /> {wakeState.isWaking ? 'Waking cloud…' : 'Connecting…'}
             </div>
           ) : isUnauthenticated ? (
             <button

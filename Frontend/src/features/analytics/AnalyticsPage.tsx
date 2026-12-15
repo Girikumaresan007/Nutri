@@ -108,7 +108,7 @@ function getWeekBoundary(date: Date) {
 }
 
 export function AnalyticsPage() {
-  const { data, isAuthenticated } = useApp();
+  const { data, isAuthenticated, authStatus, wakeState, retryConnection } = useApp();
   const [period, setPeriod] = useState<Period>('daily');
 
   // Date selection states
@@ -626,6 +626,10 @@ export function AnalyticsPage() {
             {isLoading && <Loader2 size={14} className="animate-spin text-muted" />}
             {isAuthenticated ? (
               <StatusPill tone="success">Synced with backend</StatusPill>
+            ) : authStatus === 'INITIALIZING' ? (
+              <StatusPill tone="warning">{wakeState.isWaking ? 'Waking cloud…' : 'Connecting…'}</StatusPill>
+            ) : authStatus === 'CONNECTION_ERROR' ? (
+              <StatusPill tone="warning">Reconnecting…</StatusPill>
             ) : (
               <StatusPill tone="neutral">Local guest data</StatusPill>
             )}
@@ -828,6 +832,26 @@ export function AnalyticsPage() {
           )}
         </div>
       </Card>
+
+      {/* Cloud connection / waking status */}
+      {authStatus === 'INITIALIZING' && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '12px', color: '#166534', fontSize: '0.8125rem' }}>
+          <Loader2 size={16} className="animate-spin" />
+          <span>{wakeState.isWaking ? 'Waking up NutriTrack cloud server (~30–60s)… Your verified analytics will load automatically.' : 'Connecting to your NutriTrack cloud analytics…'}</span>
+        </div>
+      )}
+
+      {authStatus === 'CONNECTION_ERROR' && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', padding: '12px 16px', background: '#fff1f2', border: '1px solid #fecdd3', borderRadius: '12px', color: '#9f1239' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertCircle size={16} />
+            <span style={{ fontSize: '0.8125rem', fontWeight: 500 }}>Cloud connection unavailable — reconnecting automatically…</span>
+          </div>
+          <Button size="sm" tone="primary" onClick={() => void retryConnection()}>
+            Retry Connection
+          </Button>
+        </div>
+      )}
 
       {/* Error state */}
       {loadError && (

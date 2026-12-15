@@ -36,9 +36,11 @@ ENV SPRING_PROFILES_ACTIVE=prod \
 
 EXPOSE 8080
 
-# Configure JVM flags for container awareness and fast startup
+# Configure JVM flags for container awareness, fast cold startup on limited vCPU, and safe RSS under 512MB RAM
 ENTRYPOINT ["java", \
     "-XX:+UseContainerSupport", \
-    "-XX:MaxRAMPercentage=75.0", \
+    "-XX:MaxRAMPercentage=55.0", \
+    "-XX:+TieredCompilation", \
+    "-XX:TieredStopAtLevel=1", \
     "-Djava.security.egd=file:/dev/./urandom", \
     "-jar", "/app/app.jar"]

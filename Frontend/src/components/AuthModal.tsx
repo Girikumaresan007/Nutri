@@ -41,7 +41,7 @@ type LoginForm = z.infer<typeof loginSchema>;
 type RegisterForm = z.infer<typeof registerSchema>;
 
 export function AuthModal() {
-  const { authModal, closeAuthModal, login, register: signup } = useApp();
+  const { authModal, closeAuthModal, login, register: signup, wakeState } = useApp();
   const [mode, setMode] = useState<'login' | 'register'>(authModal.mode);
   const [apiError, setApiError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -76,8 +76,8 @@ export function AuthModal() {
       if (err instanceof ApiError) {
         if (err.status === 401 || err.code === 'INVALID_CREDENTIALS') {
           setApiError('Incorrect email or password. Please verify your credentials.');
-        } else if (err.code === 'TIMEOUT' || err.message?.includes('timed out')) {
-          setApiError('The health cloud server is waking up from sleep. Please wait a moment and try signing in again.');
+        } else if (err.code === 'TIMEOUT' || err.code === 'NETWORK_ERROR' || err.status === 502 || err.status === 503 || err.status === 504 || err.message?.includes('timed out')) {
+          setApiError('The health cloud server is waking up from sleep (~30–60s). Please wait a moment and try signing in again.');
         } else {
           setApiError(err.message || 'Unable to sign in. Please try again.');
         }
@@ -180,6 +180,27 @@ export function AuthModal() {
         </div>
       )}
 
+      {isSubmitting && wakeState.isWaking && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '10px 14px',
+            marginBottom: '14px',
+            borderRadius: '8px',
+            background: '#f0fdf4',
+            color: '#166534',
+            fontSize: '0.8125rem',
+            fontWeight: 500,
+          }}
+          role="status"
+        >
+          <Loader2 size={15} className="spin" />
+          <span>Waking up cloud server after idle sleep (~30–60s). Signing you in automatically once ready…</span>
+        </div>
+      )}
+
       {apiError && (
         <div
           style={{
@@ -235,7 +256,7 @@ export function AuthModal() {
             <Button type="submit" disabled={isSubmitting}>
               {isSubmitting ? (
                 <>
-                  <Loader2 size={15} className="spin" /> Signing in…
+                  <Loader2 size={15} className="spin" /> {wakeState.isWaking ? 'Waking server…' : 'Signing in…'}
                 </>
               ) : (
                 'Sign in'
@@ -330,7 +351,7 @@ export function AuthModal() {
             <Button type="submit" disabled={isSubmitting}>
               {isSubmitting ? (
                 <>
-                  <Loader2 size={15} className="spin" /> Creating account…
+                  <Loader2 size={15} className="spin" /> {wakeState.isWaking ? 'Waking server…' : 'Creating account…'}
                 </>
               ) : (
                 'Create account'

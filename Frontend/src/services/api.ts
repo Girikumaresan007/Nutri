@@ -63,13 +63,27 @@ export class ApiError extends Error {
 
 // In-memory token storage only — never written to localStorage or sessionStorage
 let inMemoryAccessToken: string | null = null;
+let accessTokenExpiresAt = 0;
 
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
 }
 
-export function setAccessToken(token: string | null): void {
+export function setAccessToken(token: string | null, expiresInSeconds?: number): void {
   inMemoryAccessToken = token;
+  if (!token) {
+    accessTokenExpiresAt = 0;
+  } else if (typeof expiresInSeconds === 'number' && expiresInSeconds > 0) {
+    accessTokenExpiresAt = Date.now() + expiresInSeconds * 1000;
+  } else {
+    accessTokenExpiresAt = Date.now() + 14 * 60 * 1000;
+  }
+}
+
+export function isAccessTokenExpiringSoon(bufferMs = 90_000): boolean {
+  if (!inMemoryAccessToken) return true;
+  if (!accessTokenExpiresAt) return false;
+  return Date.now() >= accessTokenExpiresAt - bufferMs;
 }
 
 // Global hook triggered when session expires and cannot be refreshed
@@ -121,6 +135,8 @@ export interface RequestOptions extends Omit<RequestInit, 'body'> {
   skipAuth?: boolean;
   requiresCsrf?: boolean;
   timeoutMs?: number;
+  wakeFirst?: boolean;
+  retryTransient?: boolean;
 }
 
 export type RefreshResult =
@@ -128,7 +144,77 @@ export type RefreshResult =
   | { status: 'UNAUTHENTICATED'; error: string }
   | { status: 'CONNECTION_ERROR'; error: string };
 
+export interface WakeState {
+  isWaking: boolean;
+  attempt: number;
+  elapsedMs: number;
+  message: string | null;
+}
+
+export type WakeResult =
+  | { ok: true }
+  | { ok: false; offline: boolean; status?: number; error: string };
+
 let activeRefreshPromise: Promise<RefreshResult> | null = null;
+let activeWakePromise: Promise<WakeResult> | null = null;
+let lastHealthyAt = 0;
+
+const HEALTH_CACHE_TTL_MS = 15_000;
+const wakeListeners = new Set<(state: WakeState) => void>();
+let currentWakeState: WakeState = {
+  isWaking: false,
+  attempt: 0,
+  elapsedMs: 0,
+  message: null,
+};
+
+function notifyWakeState(next: WakeState): void {
+  currentWakeState = next;
+  wakeListeners.forEach((cb) => {
+    try {
+      cb(next);
+    } catch {
+      // Ignore listener errors
+    }
+  });
+}
+
+export function getWakeState(): WakeState {
+  return currentWakeState;
+}
+
+export function subscribeWakeState(listener: (state: WakeState) => void): () => void {
+  wakeListeners.add(listener);
+  listener(currentWakeState);
+  return () => {
+    wakeListeners.delete(listener);
+  };
+}
+
+export function markBackendUnhealthy(): void {
+  lastHealthyAt = 0;
+}
+
+function isJsonContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const lower = contentType.toLowerCase();
+  return lower.includes('application/json') || lower.includes('+json');
+}
+
+function isTransientProxyOrColdStartStatus(status: number, contentType: string | null): boolean {
+  if (status === 408 || status === 429 || status === 502 || status === 503 || status === 504 || status >= 520) {
+    return true;
+  }
+  // Proxy/edge layers (Render/Vercel) can return plain-text/HTML 404 or 500 during cold boot or rolling restart
+  if ((status === 404 || status === 500) && !isJsonContentType(contentType)) {
+    return true;
+  }
+  return false;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal | null): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController();
@@ -156,12 +242,149 @@ function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal | n
   return { signal: controller.signal, cleanup };
 }
 
+/**
+ * Lightweight health ping to keep an active foreground session warm on Render Free Tier
+ * or check reachability without mutating tokens or triggering auth rate limits.
+ */
+export async function pingHealth(timeoutMs = 8000): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const { signal, cleanup } = createTimeoutSignal(timeoutMs);
+  try {
+    const response = await fetch(`${BASE_URL}/actuator/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    cleanup();
+    if (!response.ok) return false;
+    const ct = response.headers.get('content-type');
+    if (!isJsonContentType(ct)) return false;
+    const payload = (await safeParseJson<{ status?: string }>(response));
+    if (payload?.status === 'UP') {
+      lastHealthyAt = Date.now();
+      return true;
+    }
+    return false;
+  } catch {
+    cleanup();
+    return false;
+  }
+}
+
+/**
+ * Shared single-flight backend wake-up loop.
+ * Uses short (<10s) GET /actuator/health probes so Vercel's ~25s proxy timeout never stalls a POST/auth request,
+ * cleanly waiting up to maxWaitMs (default 120s) for Render container cold-boot and Supabase DB pool readiness.
+ */
+export async function wakeBackend(options: { maxWaitMs?: number; probeTimeoutMs?: number; forceProbe?: boolean } = {}): Promise<WakeResult> {
+  const maxWaitMs = options.maxWaitMs ?? 120_000;
+  const probeTimeoutMs = options.probeTimeoutMs ?? 9_000;
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, offline: true, error: 'You appear to be offline.' };
+  }
+
+  if (!options.forceProbe && lastHealthyAt > 0 && Date.now() - lastHealthyAt < HEALTH_CACHE_TTL_MS) {
+    return { ok: true };
+  }
+
+  if (activeWakePromise) {
+    return activeWakePromise;
+  }
+
+  activeWakePromise = (async (): Promise<WakeResult> => {
+    const startedAt = Date.now();
+    let attempt = 0;
+    let lastStatus: number | undefined;
+    let lastError = 'Health cloud did not respond in time.';
+
+    while (Date.now() - startedAt < maxWaitMs) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { ok: false, offline: true, error: 'Device went offline.' };
+      }
+
+      attempt += 1;
+      const { signal, cleanup } = createTimeoutSignal(probeTimeoutMs);
+      try {
+        const response = await fetch(`${BASE_URL}/actuator/health`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal,
+          headers: { Accept: 'application/json' },
+        });
+        cleanup();
+        lastStatus = response.status;
+        const ct = response.headers.get('content-type');
+
+        if (response.ok && isJsonContentType(ct)) {
+          const payload = await safeParseJson<{ status?: string }>(response);
+          if (payload?.status === 'UP') {
+            lastHealthyAt = Date.now();
+            return { ok: true };
+          }
+          lastError = `Cloud server status: ${payload?.status ?? 'STARTING'}`;
+        } else {
+          lastError = `Cloud server waking up (HTTP ${response.status})`;
+        }
+      } catch (err: unknown) {
+        cleanup();
+        lastError = err instanceof Error ? err.message : 'Network request failed';
+      }
+
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= maxWaitMs) {
+        break;
+      }
+
+      notifyWakeState({
+        isWaking: true,
+        attempt,
+        elapsedMs,
+        message: elapsedMs > 12_000
+          ? 'Waking up NutriTrack cloud server (~30–60s after idle)…'
+          : 'Connecting to NutriTrack health cloud…',
+      });
+
+      const backoffMs = Math.min(2000 + attempt * 500, 4500);
+      const remainingMs = maxWaitMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) break;
+      await delay(Math.min(backoffMs, remainingMs));
+    }
+
+    return { ok: false, offline: false, status: lastStatus, error: lastError };
+  })().finally(() => {
+    activeWakePromise = null;
+    notifyWakeState({
+      isWaking: false,
+      attempt: 0,
+      elapsedMs: 0,
+      message: null,
+    });
+  });
+
+  return activeWakePromise;
+}
+
 export async function performRefresh(attempt = 1): Promise<RefreshResult> {
   if (activeRefreshPromise) {
     return activeRefreshPromise;
   }
 
   activeRefreshPromise = (async (): Promise<RefreshResult> => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { status: 'CONNECTION_ERROR', error: 'You appear to be offline.' };
+    }
+
+    // Wake the Render backend + Supabase DB pool via lightweight /actuator/health probes BEFORE sending POST /refresh.
+    // This prevents Vercel proxy timeouts during cold start and eliminates lost Set-Cookie refresh token rotations.
+    const wake = await wakeBackend({ maxWaitMs: 120_000 });
+    if (!wake.ok) {
+      return { status: 'CONNECTION_ERROR', error: wake.error };
+    }
+
     const url = `${BASE_URL}/api/v1/auth/refresh`;
     const maxAttempts = 3;
 
@@ -171,6 +394,7 @@ export async function performRefresh(attempt = 1): Promise<RefreshResult> {
         const response = await fetch(url, {
           method: 'POST',
           credentials: 'include',
+          cache: 'no-store',
           signal,
           headers: {
             Accept: 'application/json',
@@ -180,15 +404,29 @@ export async function performRefresh(attempt = 1): Promise<RefreshResult> {
         });
         cleanup();
 
-        // 401 or 403 means the refresh token is definitively invalid, expired, revoked, or missing
-        if (response.status === 401 || response.status === 403) {
+        const ct = response.headers.get('content-type');
+
+        // 401 means the refresh token is definitively invalid, expired, revoked, or missing
+        if (response.status === 401) {
           setAccessToken(null);
           return { status: 'UNAUTHENTICATED', error: 'Session expired or unauthenticated.' };
         }
 
-        // 502/503/504 can happen during Render container cold starts: retry with backoff
-        if ((response.status === 502 || response.status === 503 || response.status === 504) && currentAttempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, currentAttempt * 2500));
+        // 403 from backend JSON API (CSRF header missing); ignore non-JSON proxy/captive HTML 403s
+        if (response.status === 403) {
+          if (isJsonContentType(ct)) {
+            setAccessToken(null);
+            return { status: 'UNAUTHENTICATED', error: 'Session expired or unauthenticated.' };
+          }
+          markBackendUnhealthy();
+          return { status: 'CONNECTION_ERROR', error: 'Proxy or network interrupted authentication check.' };
+        }
+
+        // Transient proxy/cold-start statuses (502/503/504/408/429/5xx or non-JSON edge 404)
+        if ((isTransientProxyOrColdStartStatus(response.status, ct) || response.status >= 500) && currentAttempt < maxAttempts) {
+          markBackendUnhealthy();
+          await wakeBackend({ maxWaitMs: 45_000, forceProbe: true });
+          await delay(currentAttempt * 1500);
           continue;
         }
 
@@ -196,19 +434,27 @@ export async function performRefresh(attempt = 1): Promise<RefreshResult> {
           return { status: 'CONNECTION_ERROR', error: `Server returned status ${response.status}` };
         }
 
-        const data = (await response.json()) as AuthResponse;
+        const data = (await safeParseJson<AuthResponse>(response));
         if (data?.accessToken) {
-          setAccessToken(data.accessToken);
+          lastHealthyAt = Date.now();
+          setAccessToken(data.accessToken, data.expiresInSeconds);
           return { status: 'SUCCESS', data };
+        }
+
+        // Non-JSON 200 HTML fallback shouldn't happen cleanly, treat as connection error instead of false logout
+        if (!isJsonContentType(ct)) {
+          markBackendUnhealthy();
+          return { status: 'CONNECTION_ERROR', error: 'Unexpected HTML response from server during refresh.' };
         }
 
         setAccessToken(null);
         return { status: 'UNAUTHENTICATED', error: 'Missing access token in response.' };
       } catch (err: unknown) {
         cleanup();
-        // If it was a network error or timeout during a Render cold start, retry with backoff
+        markBackendUnhealthy();
         if (currentAttempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, currentAttempt * 2500));
+          await wakeBackend({ maxWaitMs: 45_000, forceProbe: true });
+          await delay(currentAttempt * 1500);
           continue;
         }
         // Network failure (offline / timeout) — PRESERVE SESSION STATE, do not treat as auth revocation
@@ -243,66 +489,100 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     ? path
     : `${BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
 
-  const headers = new Headers(options.headers);
-
-  // Set default Accept
-  if (!headers.has('Accept')) {
-    headers.set('Accept', 'application/json');
-  }
-
+  const method = (options.method ?? 'GET').toUpperCase();
   const isAuthEndpoint = path.includes('/api/v1/auth/login') || path.includes('/api/v1/auth/register') || path.includes('/api/v1/auth/refresh');
+  const canRetryTransient = options.retryTransient ?? (method === 'GET' || method === 'HEAD');
 
-  // Mandatory CSRF and client proof headers for auth/mutation endpoints
-  if (options.requiresCsrf || isAuthEndpoint) {
-    headers.set(CSRF_HEADER_NAME, CSRF_HEADER_VALUE);
-    headers.set(CLIENT_PROOF_HEADER_NAME, getClientProof());
+  if (options.wakeFirst) {
+    const wake = await wakeBackend({ maxWaitMs: 120_000 });
+    if (!wake.ok) {
+      throw new ApiError(0, wake.offline ? 'NETWORK_ERROR' : 'TIMEOUT', wake.error, path);
+    }
   }
+
+  const buildHeaders = (tokenOverride?: string | null): Headers => {
+    const headers = new Headers(options.headers);
+    if (!headers.has('Accept')) {
+      headers.set('Accept', 'application/json');
+    }
+    if (options.requiresCsrf || isAuthEndpoint) {
+      headers.set(CSRF_HEADER_NAME, CSRF_HEADER_VALUE);
+      headers.set(CLIENT_PROOF_HEADER_NAME, getClientProof());
+    }
+    if (options.body !== undefined && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    const token = tokenOverride !== undefined ? tokenOverride : inMemoryAccessToken;
+    if (!options.skipAuth && token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    return headers;
+  };
 
   let body: BodyInit | undefined;
   if (options.body !== undefined) {
     if (options.body instanceof FormData) {
       body = options.body;
-      // Do NOT set Content-Type header so browser sets multipart boundary correctly
     } else {
-      if (!headers.has('Content-Type')) {
-        headers.set('Content-Type', 'application/json');
-      }
       body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
     }
   }
 
-  // Track the exact token this request was initiated with
-  const tokenUsed = inMemoryAccessToken;
-
-  // Attach in-memory access token unless explicitly skipped
-  if (!options.skipAuth && tokenUsed && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${tokenUsed}`);
-  }
-
   const timeoutMs = options.timeoutMs ?? (isAuthEndpoint ? 45000 : 30000);
-  const { signal: timeoutSignal, cleanup: cleanupTimeout } = createTimeoutSignal(timeoutMs, options.signal);
+  const maxTransientAttempts = canRetryTransient ? 3 : 1;
 
-  const fetchInit: RequestInit = {
-    ...options,
-    headers,
-    body,
-    signal: timeoutSignal,
-    credentials: 'include', // Always include credentials so cookies flow correctly
-  };
+  let response!: Response;
+  let tokenUsed: string | null = null;
 
-  let response: Response;
-  try {
-    response = await fetch(url, fetchInit);
-  } catch (error) {
-    cleanupTimeout();
-    const isTimeout = error instanceof Error && error.message.includes('timed out');
-    const errCode = isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR';
-    const errMsg = isTimeout
-      ? `Request timed out after ${timeoutMs}ms. The server may be waking up from cold sleep.`
-      : (error instanceof Error ? error.message : 'Network request failed');
-    throw new ApiError(0, errCode, errMsg, path);
+  for (let attempt = 1; attempt <= maxTransientAttempts; attempt++) {
+    tokenUsed = inMemoryAccessToken;
+    const headers = buildHeaders(tokenUsed);
+    const { signal: timeoutSignal, cleanup: cleanupTimeout } = createTimeoutSignal(timeoutMs, options.signal);
+
+    const fetchInit: RequestInit = {
+      ...options,
+      method,
+      headers,
+      body,
+      signal: timeoutSignal,
+      credentials: 'include', // Always include credentials so cookies flow correctly
+    };
+
+    try {
+      response = await fetch(url, fetchInit);
+      cleanupTimeout();
+    } catch (error) {
+      cleanupTimeout();
+      if (options.signal?.aborted) {
+        throw error;
+      }
+      markBackendUnhealthy();
+      const isTimeout = error instanceof Error && error.message.includes('timed out');
+      if (attempt < maxTransientAttempts) {
+        await wakeBackend({ maxWaitMs: 90_000, forceProbe: true });
+        await delay(attempt * 1000);
+        continue;
+      }
+      const errCode = isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR';
+      const errMsg = isTimeout
+        ? `Request timed out after ${timeoutMs}ms. The server may be waking up from cold sleep.`
+        : (error instanceof Error ? error.message : 'Network request failed');
+      throw new ApiError(0, errCode, errMsg, path);
+    }
+
+    const ct = response.headers.get('content-type');
+    if (
+      attempt < maxTransientAttempts &&
+      (isTransientProxyOrColdStartStatus(response.status, ct) || (method === 'GET' && response.status >= 500))
+    ) {
+      markBackendUnhealthy();
+      await wakeBackend({ maxWaitMs: 90_000, forceProbe: true });
+      await delay(attempt * 1000);
+      continue;
+    }
+
+    break;
   }
-  cleanupTimeout();
 
   // Handle 401 Unauthenticated for authenticated requests (with concurrency-safe refresh)
   if (response.status === 401 && !options.skipAuth && !isAuthEndpoint) {
@@ -317,11 +597,17 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     }
 
     if (newToken) {
-      // Retry original request with verified new token
-      headers.set('Authorization', `Bearer ${newToken}`);
+      const retryHeaders = buildHeaders(newToken);
       const { signal: retrySignal, cleanup: cleanupRetry } = createTimeoutSignal(timeoutMs, options.signal);
       try {
-        response = await fetch(url, { ...fetchInit, headers, signal: retrySignal });
+        response = await fetch(url, {
+          ...options,
+          method,
+          headers: retryHeaders,
+          body,
+          signal: retrySignal,
+          credentials: 'include',
+        });
       } catch (error) {
         cleanupRetry();
         const isTimeout = error instanceof Error && error.message.includes('timed out');
@@ -356,6 +642,8 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     );
   }
 
+  lastHealthyAt = Date.now();
+
   if (response.status === 204) {
     return undefined as unknown as T;
   }
@@ -384,14 +672,23 @@ export const api = {
 
 export const authApi = {
   async register(data: RegisterRequest): Promise<AuthResponse> {
-    const res = await api.post<AuthResponse>('/api/v1/auth/register', data, { skipAuth: true, timeoutMs: 45000 });
-    setAccessToken(res.accessToken);
+    const res = await api.post<AuthResponse>('/api/v1/auth/register', data, {
+      skipAuth: true,
+      timeoutMs: 45000,
+      wakeFirst: true,
+    });
+    setAccessToken(res.accessToken, res.expiresInSeconds);
     return res;
   },
 
   async login(credentials: LoginRequest): Promise<AuthResponse> {
-    const res = await api.post<AuthResponse>('/api/v1/auth/login', credentials, { skipAuth: true, timeoutMs: 45000 });
-    setAccessToken(res.accessToken);
+    const res = await api.post<AuthResponse>('/api/v1/auth/login', credentials, {
+      skipAuth: true,
+      timeoutMs: 45000,
+      wakeFirst: true,
+      retryTransient: true,
+    });
+    setAccessToken(res.accessToken, res.expiresInSeconds);
     return res;
   },
 

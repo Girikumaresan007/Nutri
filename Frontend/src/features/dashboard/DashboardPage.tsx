@@ -29,11 +29,15 @@ export function DashboardPage() {
     pushToast,
     authStatus,
     isAuthenticated,
+    isAutoReconnecting,
+    syncError,
+    wakeState,
     dailySummary,
     openAuthModal,
     currentUser,
     isFoodLoading,
     retryConnection,
+    resyncAllData,
   } = useApp();
   const navigate = useNavigate();
   const isConnecting = authStatus === 'INITIALIZING';
@@ -172,6 +176,28 @@ export function DashboardPage() {
         </div>
       )}
 
+      {isConnecting && wakeState.isWaking && (
+        <div
+          style={{
+            padding: '12px 16px',
+            borderRadius: '10px',
+            background: '#f0fdf4',
+            border: '1px solid #bbf7d0',
+            color: '#166534',
+            fontSize: '12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div>
+            <strong>Waking NutriTrack Cloud…</strong> Free cloud hosting sleeps after inactivity and usually connects within ~30–60 seconds. Your data will load automatically.
+          </div>
+        </div>
+      )}
+
       {authStatus === 'CONNECTION_ERROR' && (
         <div
           style={{
@@ -189,10 +215,38 @@ export function DashboardPage() {
           }}
         >
           <div>
-            <strong>Cloud Connection Unavailable:</strong> We could not connect to your NutriTrack health cloud. Your session is preserved safely.
+            <strong>Cloud Connection Unavailable:</strong>{' '}
+            {isAutoReconnecting
+              ? 'Waking server and reconnecting your session automatically…'
+              : 'We could not reach the NutriTrack cloud server yet. Your session is preserved safely and will reconnect automatically.'}
           </div>
           <Button size="sm" tone="primary" onClick={() => void retryConnection()}>
             Retry Connection
+          </Button>
+        </div>
+      )}
+
+      {isAuthenticated && syncError && (
+        <div
+          style={{
+            padding: '12px 16px',
+            borderRadius: '10px',
+            background: '#fffbeb',
+            border: '1px solid #fde68a',
+            color: '#92400e',
+            fontSize: '12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div>
+            <strong>Cloud Sync Incomplete:</strong> {syncError}
+          </div>
+          <Button size="sm" tone="secondary" onClick={() => void resyncAllData()}>
+            Retry Sync
           </Button>
         </div>
       )}
@@ -241,7 +295,9 @@ export function DashboardPage() {
                 <div className="skeleton-pulse" style={{ width: '90px', height: '24px', margin: '4px 0 8px' }} />
                 <div className="skeleton-pulse" style={{ width: '130px', height: '20px', borderRadius: '12px' }} />
                 <p className="muted-copy">
-                  {isConnecting ? 'Connecting to secure health cloud…' : 'Synchronizing verified nutrition…'}
+                  {isConnecting
+                    ? (wakeState.isWaking ? 'Waking cloud server… (~30–60s)' : 'Connecting to secure health cloud…')
+                    : 'Synchronizing verified nutrition…'}
                 </p>
               </div>
             </div>
